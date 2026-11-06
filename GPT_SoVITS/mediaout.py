@@ -47,6 +47,9 @@ DEFAULT_ASR_SPLIT_RATIO = 0.20  # 字数差超过 20% 时拆句
 DEFAULT_ASR_RETRY_RATIO = 0.10  # 字数差超过 10% 时重新生成一次
 DEFAULT_ASR_IGNORE_UNITS = 2.0  # 字数差在 2 个字以内视为无差异
 DEFAULT_LOUDNESS_OUTLIER_DB = 12.0  # 低于响度中位数该值的段视为明显偏离，直接剔除
+DEFAULT_TRANSITION_MS = 200        # 拼接时检测/渐变的首尾时长
+DEFAULT_TRANSITION_MAX_DB = 6.0    # 拼接渐变的最大增益，避免过于突兀
+DEFAULT_TRANSITION_MIN_DIFF_DB = 0.5  # 小于该响度差时不做渐变
 
 
 def _clean(text: str) -> str:
@@ -438,7 +441,8 @@ def _segment_dbfs(segment):
 
 def normalize_loudness(pieces, target_dbfs=None, outlier_db: float = DEFAULT_LOUDNESS_OUTLIER_DB):
     """
-    计算所有片段的平均响度，再用增益把每段拉到该响度（接近即可）。
+    计算所有片段的平均响度，只把偏小的片段提升到该响度。
+    比平均响度大的片段保持原样（只提升、不降低）。
     明显偏离的段（近乎静音等）直接剔除：既不参与平均响度，也不做增益。
 
     :param pieces:      AudioPiece 列表，会被原地修改并返回
@@ -470,7 +474,7 @@ def normalize_loudness(pieces, target_dbfs=None, outlier_db: float = DEFAULT_LOU
         target = float(target_dbfs)
         excluded = []
 
-    print(f"[mediaout] 平均响度 {target:.1f} dBFS，统一 {len(levels) - len(excluded)} 段音频的响度")
+    print(f"[mediaout] 平均响度 {target:.1f} dBFS，只提升偏小的音频响度")
 
     for piece in pieces:
         db = _segment_dbfs(piece.segment)
@@ -479,10 +483,108 @@ def normalize_loudness(pieces, target_dbfs=None, outlier_db: float = DEFAULT_LOU
         if target_dbfs is None and db < median - outlier_db:
             continue  # 近乎静音等明显偏离的段直接跳过
         gain = target - db
-        if abs(gain) >= 0.05:
+        if gain >= 0.05:  # 只提升，不降低
             piece.segment = piece.segment.apply_gain(gain)
 
     return pieces
+
+
+# ---------------------------------------------------------------------------
+# 段间响度过渡：避免前一段结尾和后一段开头音量跳变
+# ---------------------------------------------------------------------------
+
+
+def _slice_dbfs(segment, start_ms, end_ms):
+    """取一段音频区间的 RMS 响度（dBFS），静音/空区间返回 None。"""
+    start = max(0, int(start_ms))
+    end = min(len(segment), int(end_ms))
+    if end <= start:
+        return None
+    try:
+        db = float(segment[start:end].dBFS)
+    except Exception:
+        return None
+    return db if math.isfinite(db) else None
+
+
+def _apply_gain_curve(segment, start_ms, length_ms, start_db, end_db):
+    """在指定区间按 dB 线性变化施加增益。"""
+    if segment.sample_width != 2:
+        return segment  # 目前 TTS 输出都是 16bit，其他位宽直接跳过
+
+    samples = np.asarray(segment.get_array_of_samples())
+    if segment.channels > 1:
+        samples = samples.reshape(-1, segment.channels)
+        total_frames = samples.shape[0]
+    else:
+        total_frames = samples.shape[0]
+
+    count = int(round(segment.frame_rate * length_ms / 1000.0))
+    start = max(0, int(round(segment.frame_rate * start_ms / 1000.0)))
+    count = min(count, total_frames - start)
+    if count <= 0:
+        return segment
+
+    gains = np.power(10.0, np.linspace(start_db, end_db, count) / 20.0)
+    if segment.channels > 1:
+        gains = gains[:, None]
+
+    work = samples.astype(np.float64)
+    work[start:start + count] *= gains
+    work = np.clip(work, -32768, 32767).astype(np.int16)
+
+    return AudioSegment(
+        data=work.tobytes(),
+        sample_width=2,
+        frame_rate=segment.frame_rate,
+        channels=segment.channels,
+    )
+
+
+def smooth_loudness_transition(
+    prev,
+    nxt,
+    transition_ms: int = DEFAULT_TRANSITION_MS,
+    max_db: float = DEFAULT_TRANSITION_MAX_DB,
+    min_diff_db: float = DEFAULT_TRANSITION_MIN_DIFF_DB,
+):
+    """
+    检测前一段末尾与后一段的响度差，做一次轻微的渐变：
+    - 前一段结尾比后一段轻：把前一段末尾逐渐提升到接近后一段响度；
+    - 后一段比前一段轻：让后一段开头从前一段响度逐渐降到自身响度。
+    返回 (处理后的前一段, 处理后的后一段)。
+    """
+    if len(prev) == 0 or len(nxt) == 0:
+        return prev, nxt
+
+    duration = int(min(transition_ms, len(prev), len(nxt)))
+    if duration <= 0:
+        return prev, nxt
+
+    tail_db = _slice_dbfs(prev, len(prev) - duration, len(prev))
+    next_db = _segment_dbfs(nxt)
+    next_head_db = _slice_dbfs(nxt, 0, duration)
+    if tail_db is None or next_db is None or next_head_db is None:
+        return prev, nxt
+
+    diff = next_db - tail_db
+    if diff > min_diff_db:
+        boost = min(diff, max_db)
+        print(
+            f"[mediaout] 段间响度渐变：上一段末尾提升 {boost:.1f}dB"
+            f"（{duration}ms）"
+        )
+        prev = _apply_gain_curve(prev, len(prev) - duration, duration, 0.0, boost)
+    elif -diff > min_diff_db:
+        start_gain = min(max(tail_db - next_head_db, 0.0), max_db)
+        if start_gain >= 0.05:
+            print(
+                f"[mediaout] 段间响度渐变：下一段开头由 +{start_gain:.1f}dB"
+                f" 降到 0dB（{duration}ms）"
+            )
+            nxt = _apply_gain_curve(nxt, 0, duration, start_gain, 0.0)
+
+    return prev, nxt
 
 
 # ---------------------------------------------------------------------------
@@ -519,12 +621,35 @@ def numpy_to_audiosegment(audio_tuple: tuple) -> AudioSegment:
     )
 
 
-def concat_with_silence(segments: list, silence_ms: int = 500) -> AudioSegment:
+def concat_with_silence(
+    segments: list,
+    silence_ms: int = 500,
+    smooth_transition: bool = True,
+    transition_ms: int = DEFAULT_TRANSITION_MS,
+    transition_max_db: float = DEFAULT_TRANSITION_MAX_DB,
+    transition_min_diff_db: float = DEFAULT_TRANSITION_MIN_DIFF_DB,
+) -> AudioSegment:
     """
     将多个 AudioSegment 按顺序拼接，每段之间插入指定时长的静音。
+    拼接前会检测相邻两段的响度差并做轻微渐变，避免音量突然跳变。
     """
+    segments = [seg for seg in (segments or []) if seg is not None and len(seg) > 0]
     if not segments:
         return AudioSegment.empty()
+
+    if smooth_transition and len(segments) > 1:
+        adjusted = [segments[0]]
+        for next_segment in segments[1:]:
+            prev_segment, next_segment = smooth_loudness_transition(
+                adjusted[-1],
+                next_segment,
+                transition_ms=transition_ms,
+                max_db=transition_max_db,
+                min_diff_db=transition_min_diff_db,
+            )
+            adjusted[-1] = prev_segment
+            adjusted.append(next_segment)
+        segments = adjusted
 
     silence = AudioSegment.silent(duration=silence_ms)
     combined = segments[0]
