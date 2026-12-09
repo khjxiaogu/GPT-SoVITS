@@ -197,3 +197,4 @@ cython_debug/
 /kh_models
 /tools/asr/models
 /train_configs/*
+empapi_data/
