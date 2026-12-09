@@ -196,3 +196,4 @@ cython_debug/
 .pypirc
 /kh_models
 /tools/asr/models
+/train_configs/*

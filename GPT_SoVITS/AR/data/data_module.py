@@ -56,8 +56,8 @@ class Text2SemanticDataModule(LightningDataModule):
             sampler=sampler,
             collate_fn=self._train_dataset.collate,
             num_workers=self.num_workers,
-            persistent_workers=True,
-            prefetch_factor=16,
+            persistent_workers=self.num_workers > 0,
+            prefetch_factor=16 if self.num_workers > 0 else None,
         )
 
     def val_dataloader(self):
@@ -66,9 +66,9 @@ class Text2SemanticDataModule(LightningDataModule):
             batch_size=1,
             shuffle=False,
             collate_fn=self._train_dataset.collate,
-            num_workers=max(self.num_workers, 12),
-            persistent_workers=True,
-            prefetch_factor=16,
+            num_workers=max(self.num_workers, 12) if self.num_workers > 0 else 0,
+            persistent_workers=self.num_workers > 0,
+            prefetch_factor=16 if self.num_workers > 0 else None,
         )
 
     # 这个会使用到嘛？

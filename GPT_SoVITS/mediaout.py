@@ -7,7 +7,9 @@
 3. 字数差超过 20% 时按“最靠近句子中间的逗号”拆句重新生成；
 4. 已不可再切、或字数差在 10%~20% 之间时重新生成一次，取字数差最小的版本；
 5. 字数差在 2 个字以内视为无差异；
-6. 把各段响度统一拉到平均响度（明显偏离的段直接剔除）。
+6. 把各段响度统一拉到平均响度（明显偏离的段直接剔除）；
+7. 支持流式输出：合成完下一段后，把上一段按截至当前的平均响度提升，
+   并做好段间补间再交给调用方发送。
 """
 
 from dataclasses import dataclass
@@ -50,6 +52,9 @@ DEFAULT_LOUDNESS_OUTLIER_DB = 12.0  # 低于响度中位数该值的段视为明
 DEFAULT_TRANSITION_MS = 200        # 拼接时检测/渐变的首尾时长
 DEFAULT_TRANSITION_MAX_DB = 6.0    # 拼接渐变的最大增益，避免过于突兀
 DEFAULT_TRANSITION_MIN_DIFF_DB = 0.5  # 小于该响度差时不做渐变
+DEFAULT_SENTENCE_GAP_MS = 300      # 同一段内容里句与句之间的静音
+DEFAULT_SEGMENT_GAP_MS = 500       # 内容段与内容段之间的静音
+DEFAULT_STREAM_MAX_GAIN_DB = 12.0  # 流式响度调整的最大增益，避免把噪声放大
 
 
 def _clean(text: str) -> str:
@@ -439,6 +444,27 @@ def _segment_dbfs(segment):
     return db
 
 
+def loudness_reference(levels, outlier_db: float = DEFAULT_LOUDNESS_OUTLIER_DB):
+    """
+    根据一组 RMS 响度计算目标响度。
+
+    返回 (目标响度, 离群阈值)：
+    - 目标响度取“剔除明显偏小的值”之后的平均值；
+    - 低于阈值的片段视为明显偏离（近乎静音等），不参与平均，也不做增益。
+    没有有效响度时返回 (None, None)。
+    """
+    if not levels:
+        return None, None
+
+    median = float(np.median(levels))
+    threshold = median - outlier_db
+    kept = [db for db in levels if db >= threshold]
+    if not kept:
+        kept = levels
+        threshold = None
+    return float(np.mean(kept)), threshold
+
+
 def normalize_loudness(pieces, target_dbfs=None, outlier_db: float = DEFAULT_LOUDNESS_OUTLIER_DB):
     """
     计算所有片段的平均响度，只把偏小的片段提升到该响度。
@@ -459,12 +485,8 @@ def normalize_loudness(pieces, target_dbfs=None, outlier_db: float = DEFAULT_LOU
         return pieces
 
     if target_dbfs is None:
-        median = float(np.median(levels))
-        kept = [db for db in levels if db >= median - outlier_db]
-        if not kept:
-            kept = levels
-        target = float(np.mean(kept))
-        excluded = [db for db in levels if db < median - outlier_db]
+        target, threshold = loudness_reference(levels, outlier_db)
+        excluded = [db for db in levels if threshold is not None and db < threshold]
         if excluded:
             print(
                 f"[mediaout] 剔除 {len(excluded)} 段明显偏离的音频"
@@ -472,7 +494,7 @@ def normalize_loudness(pieces, target_dbfs=None, outlier_db: float = DEFAULT_LOU
             )
     else:
         target = float(target_dbfs)
-        excluded = []
+        threshold = None
 
     print(f"[mediaout] 平均响度 {target:.1f} dBFS，只提升偏小的音频响度")
 
@@ -480,7 +502,7 @@ def normalize_loudness(pieces, target_dbfs=None, outlier_db: float = DEFAULT_LOU
         db = _segment_dbfs(piece.segment)
         if db is None:
             continue
-        if target_dbfs is None and db < median - outlier_db:
+        if threshold is not None and db < threshold:
             continue  # 近乎静音等明显偏离的段直接跳过
         gain = target - db
         if gain >= 0.05:  # 只提升，不降低
@@ -587,6 +609,66 @@ def smooth_loudness_transition(
     return prev, nxt
 
 
+def _head_dbfs(segment, duration_ms: int = DEFAULT_TRANSITION_MS):
+    """取一段音频开头的 RMS 响度（dBFS），空音频返回 None。"""
+    return _slice_dbfs(segment, 0, min(duration_ms, len(segment)))
+
+
+def _predicted_head_dbfs(segment, target_dbfs, max_gain_db):
+    """
+    预测“下一段”按目标响度调整后的开头响度。
+
+    流式发送前一段时，下一段还没有做响度调整；这里按同一个目标响度预估它的
+    增益，用来给前一段结尾做补间。
+    """
+    head_db = _head_dbfs(segment)
+    db = _segment_dbfs(segment)
+    if head_db is None or db is None or target_dbfs is None:
+        return head_db
+    # 与 boost_loudness 一致：只提升，不降低
+    gain = min(max(target_dbfs - db, 0.0), max_gain_db)
+    return head_db + gain
+
+
+def transition_tail_loudness(
+    segment,
+    next_head_db,
+    transition_ms: int = DEFAULT_TRANSITION_MS,
+    max_db: float = DEFAULT_TRANSITION_MAX_DB,
+    min_diff_db: float = DEFAULT_TRANSITION_MIN_DIFF_DB,
+):
+    """
+    流式发送前对“前一段”的结尾做响度补间。
+
+    在 transition_ms 内把结尾响度平滑地拉向下一段开头，避免播放到段间时音量
+    突然跳变。与 smooth_loudness_transition 不同，这里只改前一段（下一段还没
+    最终确定），因此结尾既可以升也可以降，变化幅度限制在 ±max_db。
+    """
+    if len(segment) == 0 or next_head_db is None:
+        return segment
+
+    duration = int(min(transition_ms, len(segment)))
+    if duration <= 1:
+        return segment
+
+    tail_db = _slice_dbfs(segment, len(segment) - duration, len(segment))
+    if tail_db is None:
+        return segment
+
+    diff = float(next_head_db) - tail_db
+    if abs(diff) <= min_diff_db:
+        return segment
+
+    delta = max(-max_db, min(max_db, diff))
+    if abs(delta) < 0.05:
+        return segment
+    print(
+        f"[mediaout] 流式补间：上一段结尾 {tail_db:.1f} -> {tail_db + delta:.1f} dBFS"
+        f"（{duration}ms，{delta:+.1f}dB）"
+    )
+    return _apply_gain_curve(segment, len(segment) - duration, duration, 0.0, delta)
+
+
 # ---------------------------------------------------------------------------
 # 基础音频工具
 # ---------------------------------------------------------------------------
@@ -656,6 +738,184 @@ def concat_with_silence(
     for seg in segments[1:]:
         combined += silence + seg
     return combined
+
+
+# ---------------------------------------------------------------------------
+# 流式输出：合成完下一段后，把上一段调好响度、做好补间，再交给调用方发送
+# ---------------------------------------------------------------------------
+
+
+def boost_loudness(
+    segment: AudioSegment,
+    target_dbfs,
+    max_gain_db: float = DEFAULT_STREAM_MAX_GAIN_DB,
+):
+    """
+    把一段音频的 RMS 响度提升到目标值；达到或超过目标的保持原样。
+    与 normalize_loudness 一样只提升、不降低，避免把情绪较重的段压小；
+    单次提升限制在 max_gain_db 内。
+    """
+    if target_dbfs is None or len(segment) == 0:
+        return segment
+
+    db = _segment_dbfs(segment)
+    if db is None:
+        return segment
+
+    gain = min(target_dbfs - db, max_gain_db)
+    if gain < 0.05:
+        return segment
+    return segment.apply_gain(gain)
+
+
+class StreamingAssembler:
+    """
+    流式组包器：逐段喂入已合成的 AudioPiece 列表，按“截至目前”的平均响度
+    把上一段调好并交出来。
+
+    每段到达时：
+    1. 记录这一段所有句子的原始响度；
+    2. 把上一段（此时下一段已经合成完）偏小的句子提升到当前平均值；
+    3. 段内按 sentence_gap_ms 拼接并做句间渐变；
+    4. 用下一段开头的响度给上一段结尾做补间；
+    5. 如果不是最后一段，末尾补上 segment_gap_ms，作为可发送的音频返回。
+
+    最后一段没有“下一段”，在 finish() 时调好响度直接返回。
+    这样调用方拿到一段就能立刻发送，而不用等整篇合成完。
+    """
+
+    def __init__(
+        self,
+        *,
+        sentence_gap_ms: int = DEFAULT_SENTENCE_GAP_MS,
+        segment_gap_ms: int = DEFAULT_SEGMENT_GAP_MS,
+        transition_ms: int = DEFAULT_TRANSITION_MS,
+        transition_max_db: float = DEFAULT_TRANSITION_MAX_DB,
+        transition_min_diff_db: float = DEFAULT_TRANSITION_MIN_DIFF_DB,
+        loudness_outlier_db: float = DEFAULT_LOUDNESS_OUTLIER_DB,
+        max_gain_db: float = DEFAULT_STREAM_MAX_GAIN_DB,
+    ):
+        self.sentence_gap_ms = int(sentence_gap_ms)
+        self.segment_gap_ms = int(segment_gap_ms)
+        self.transition_ms = int(transition_ms)
+        self.transition_max_db = float(transition_max_db)
+        self.transition_min_diff_db = float(transition_min_diff_db)
+        self.loudness_outlier_db = float(loudness_outlier_db)
+        self.max_gain_db = float(max_gain_db)
+        self._levels = []      # 已合成句子的原始响度，用于计算“至今的平均音量”
+        self._pending = None   # 已合成、等下一段到达后再发送的段
+
+    def add(self, pieces):
+        """
+        加入一段（AudioPiece 列表）。
+        返回上一段处理好的 AudioSegment；还没有上一段时返回 None。
+        """
+        pieces = [
+            piece for piece in (pieces or [])
+            if piece is not None
+            and piece.segment is not None
+            and len(piece.segment) > 0
+        ]
+        if not pieces:
+            return None
+
+        for piece in pieces:
+            db = _segment_dbfs(piece.segment)
+            if db is not None:
+                self._levels.append(db)
+
+        previous, self._pending = self._pending, pieces
+        if previous is None:
+            return None
+        return self._assemble(previous, next_pieces=pieces)
+
+    def finish(self):
+        """所有段都加入完后调用，返回最后一段处理好的 AudioSegment。"""
+        previous, self._pending = self._pending, None
+        if previous is None:
+            return None
+        return self._assemble(previous, next_pieces=None)
+
+    def _assemble(self, pieces, next_pieces):
+        target, threshold = loudness_reference(self._levels, self.loudness_outlier_db)
+        if target is not None:
+            print(f"[mediaout] 流式：当前平均响度 {target:.1f} dBFS，提升上一段偏小的句子")
+            for piece in pieces:
+                db = _segment_dbfs(piece.segment)
+                if db is None:
+                    continue
+                if threshold is not None and db < threshold:
+                    # 与 normalize_loudness 一致：明显偏小的段不参与、也不调整
+                    continue
+                piece.segment = boost_loudness(piece.segment, target, self.max_gain_db)
+
+        # 段内多句：按句间静音拼接，并做句间响度渐变
+        chunk = concat_with_silence(
+            [piece.segment for piece in pieces],
+            silence_ms=self.sentence_gap_ms,
+            smooth_transition=True,
+            transition_ms=self.transition_ms,
+            transition_max_db=self.transition_max_db,
+            transition_min_diff_db=self.transition_min_diff_db,
+        )
+        if len(chunk) == 0:
+            return None
+
+        if next_pieces:
+            # 下一段还没调响度，按同一个目标响度预估它开头会落在多少 dBFS
+            next_head_db = _predicted_head_dbfs(
+                next_pieces[0].segment, target, self.max_gain_db
+            )
+            chunk = transition_tail_loudness(
+                chunk,
+                next_head_db,
+                transition_ms=self.transition_ms,
+                max_db=self.transition_max_db,
+                min_diff_db=self.transition_min_diff_db,
+            )
+            if self.segment_gap_ms > 0:
+                chunk += AudioSegment.silent(
+                    duration=self.segment_gap_ms, frame_rate=chunk.frame_rate
+                )
+
+        return chunk
+
+
+def stream_segments(
+    segments,
+    *,
+    sentence_gap_ms: int = DEFAULT_SENTENCE_GAP_MS,
+    segment_gap_ms: int = DEFAULT_SEGMENT_GAP_MS,
+    transition_ms: int = DEFAULT_TRANSITION_MS,
+    transition_max_db: float = DEFAULT_TRANSITION_MAX_DB,
+    transition_min_diff_db: float = DEFAULT_TRANSITION_MIN_DIFF_DB,
+    loudness_outlier_db: float = DEFAULT_LOUDNESS_OUTLIER_DB,
+    max_gain_db: float = DEFAULT_STREAM_MAX_GAIN_DB,
+):
+    """
+    流式整理逐段合成的音频。
+
+    :param segments: 可迭代对象，每次产出一段的 AudioPiece 列表（生成器即可）
+    :yield: 可以直接导出/发送的 AudioSegment，顺序与内容段一致
+
+    每收到下一段，就产出上一段；最后一段在迭代结束时产出。
+    """
+    assembler = StreamingAssembler(
+        sentence_gap_ms=sentence_gap_ms,
+        segment_gap_ms=segment_gap_ms,
+        transition_ms=transition_ms,
+        transition_max_db=transition_max_db,
+        transition_min_diff_db=transition_min_diff_db,
+        loudness_outlier_db=loudness_outlier_db,
+        max_gain_db=max_gain_db,
+    )
+    for pieces in segments:
+        chunk = assembler.add(pieces)
+        if chunk is not None:
+            yield chunk
+    chunk = assembler.finish()
+    if chunk is not None:
+        yield chunk
 
 
 def export_as_mp3_bytes(audio_segment: AudioSegment) -> bytes:

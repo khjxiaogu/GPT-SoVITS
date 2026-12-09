@@ -116,15 +116,16 @@ def run(rank, n_gpus, hps):
         shuffle=True,
     )
     collate_fn = TextAudioSpeakerCollate(version=hps.model.version)
+    nw = int(os.environ.get("S2_NUM_WORKERS", 5))
     train_loader = DataLoader(
         train_dataset,
-        num_workers=5,
+        num_workers=nw,
         shuffle=False,
         pin_memory=True,
         collate_fn=collate_fn,
         batch_sampler=train_sampler,
-        persistent_workers=True,
-        prefetch_factor=3,
+        persistent_workers=nw > 0,
+        **({"prefetch_factor": 3} if nw > 0 else {}),
     )
     # if rank == 0:
     #     eval_dataset = TextAudioSpeakerLoader(hps.data.validation_files, hps.data, val=True)

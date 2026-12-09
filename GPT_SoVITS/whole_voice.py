@@ -2,11 +2,14 @@
 """WebUI“整段语音”页签。
 
 功能：
-1. 按 localemp 的请求格式（chara + content[{emotion,text}]）手动录入分段，
-   一键生成整段语音；
+1. 按 localemp 的请求格式（chara + content[{emotion,text,speed}]）手动录入分段，
+   一键生成整段语音；speed 为可选语速倍率，缺省 1；
 2. 用大语言模型（OpenAI 兼容 /chat/completions）根据剧情文本自动生成分段 JSON，
    支持流式返回与“思考”参数，所有 API 参数均可在页面上配置；
-3. 生成流程复用 mediaout：逐句切分、切静音、ASR 字数校验、响度统一。
+3. 生成时逐段调速：最终语速 = 界面总语速 × 该段 speed；
+4. 角色的 meta.json 可配置 top_k / top_p / temperature 等合成参数，
+   切换角色时自动载入界面；
+5. 生成流程复用 mediaout：逐句切分、切静音、ASR 字数校验、响度统一。
 """
 
 import atexit
@@ -26,6 +29,7 @@ import requests
 import mediaout
 import llm_config
 from asr_utils import get_asr_model, recognize_audio
+from meta_params import read_synthesis_params
 
 # 全部使用项目内相对目录（以项目根目录为工作目录），方便整体迁移
 KH_MODELS_DIR = "kh_models"
@@ -35,6 +39,11 @@ EMOTIONS = ["开心", "吃惊", "恐惧", "难过", "生气", "中立", "厌恶"
 REF_EXTS = (".mp3", ".wav", ".ogg", ".flac", ".m4a")
 DEFAULT_PROMPT_PATH = os.path.join("prompts", "voice-tags.txt")
 DEFAULT_THINKING_JSON = '{"enable_thinking": true}'
+
+# 每段语速倍率（可选字段）：1 表示不变速，最终语速 = 界面总语速 × 该字段
+DEFAULT_SPEED = 1.0
+SPEED_MIN = 0.5
+SPEED_MAX = 2.0
 
 # 常用接口参数模板（API Key 不预置，需自己填写）
 API_TEMPLATES = {
@@ -298,6 +307,17 @@ def build_user_content(persona, story):
     return persona_block + "\n\n【待处理语音文本】\n" + story
 
 
+def load_synthesis_params(chara, language_choices=None, default_language="中文"):
+    """读取角色 meta.json 里的合成参数；没有角色或读取失败时返回默认值。"""
+    meta = None
+    if chara:
+        try:
+            _, meta = resolve_character(chara)
+        except Exception:
+            meta = None
+    return read_synthesis_params(meta, language_choices, default_language)
+
+
 # ---------------------------------------------------------------------------
 # 分段数据校整
 # ---------------------------------------------------------------------------
@@ -311,10 +331,34 @@ def _cell(value):
     return str(value).strip()
 
 
+def parse_speed(value):
+    """
+    把分段里的 speed 转成浮点倍率；缺省、非法或非正数一律按 1，超范围则截断。
+    字符串里带“1.2 倍”之类说明时，取其中第一个数字。
+    """
+    if value is None:
+        return DEFAULT_SPEED
+    if isinstance(value, float) and math.isnan(value):
+        return DEFAULT_SPEED
+    if isinstance(value, str):
+        matched = re.search(r"[0-9]+(?:\.[0-9]+)?", value)
+        if not matched:
+            return DEFAULT_SPEED
+        value = matched.group(0)
+    try:
+        speed = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_SPEED
+    if not math.isfinite(speed) or speed <= 0:
+        return DEFAULT_SPEED
+    return round(min(max(speed, SPEED_MIN), SPEED_MAX), 2)
+
+
 def normalize_segments(raw):
     """
-    把表格行 / 字典列表 / {"data": [...]} 统一成 [{"emotion":..., "text":...}]。
-    空文本行直接跳过，非法情感标签抛 ValueError。
+    把表格行 / 字典列表 / {"data": [...]} 统一成
+    [{"emotion":..., "text":..., "speed":...}]。
+    空文本行直接跳过，非法情感标签抛 ValueError；speed 缺省为 1。
     """
     if raw is None:
         return []
@@ -337,10 +381,12 @@ def normalize_segments(raw):
             if len(item) < 2:
                 continue
             emotion, text = item[0], item[1]
+            speed = item[2] if len(item) > 2 else DEFAULT_SPEED
         elif isinstance(item, dict):
             emotion, text = item.get("emotion"), item.get("text")
+            speed = item.get("speed", DEFAULT_SPEED)
         else:
-            raise ValueError(f"第 {index} 段格式不对，应为 emotion/text")
+            raise ValueError(f"第 {index} 段格式不对，应为 emotion/text/speed")
 
         emotion = _cell(emotion)
         text = _cell(text)
@@ -350,13 +396,15 @@ def normalize_segments(raw):
             raise ValueError(
                 f"第 {index} 段的情感标签“{emotion}”无效，只能使用：{'、'.join(EMOTIONS)}"
             )
-        segments.append({"emotion": emotion, "text": text})
+        segments.append(
+            {"emotion": emotion, "text": text, "speed": parse_speed(speed)}
+        )
 
     return segments
 
 
 def segments_to_rows(segments):
-    return [[item["emotion"], item["text"]] for item in segments]
+    return [[item["emotion"], item["text"], item["speed"]] for item in segments]
 
 
 def segments_to_json(segments):
@@ -377,7 +425,7 @@ def json_to_table(raw):
     except Exception as exc:
         return gr.update(), f"❌ JSON 解析失败：{exc}"
     if not segments:
-        return [["中立", ""]], "⚠️ JSON 中没有有效分段"
+        return [["中立", "", DEFAULT_SPEED]], "⚠️ JSON 中没有有效分段"
     return segments_to_rows(segments), f"✅ 已导入 {len(segments)} 段"
 
 
@@ -427,11 +475,53 @@ def _content_text(content):
     return str(content)
 
 
+# OpenAI 兼容接口里常见的思维链字段
+REASONING_KEYS = (
+    "reasoning_content",
+    "reasoning",
+    "reasoning_text",
+    "reasoning_details",
+    "thinking",
+    "thinking_content",
+    "cot",
+)
+
+
+def _text_parts(value):
+    """把字符串 / 字符串数组 / {"text": ...} 递归拍平成文本片段。"""
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            parts.extend(_text_parts(item))
+        return parts
+    if isinstance(value, dict):
+        for key in ("text", "content", "reasoning", "reasoning_content", "summary", "thinking"):
+            if key in value:
+                return _text_parts(value[key])
+    return []
+
+
+def _reasoning_text(payload):
+    """提取一个 message/delta 里的思维链文本；没有则返回空字符串。"""
+    if not isinstance(payload, dict):
+        return ""
+    for key in REASONING_KEYS:
+        text = "".join(_text_parts(payload.get(key)))
+        if text:
+            return text
+    return ""
+
+
 def _extract_message_text(data):
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError(f"API 返回中没有 choices：{json.dumps(data, ensure_ascii=False)[:500]}")
     message = choices[0].get("message") or {}
+    reasoning = _reasoning_text(message)
+    if reasoning:
+        print(f"\n[whole_voice] 思维链：\n{reasoning}\n", flush=True)
     text = _content_text(message.get("content"))
     if not text:
         raise RuntimeError("API 返回的 message.content 为空")
@@ -440,6 +530,7 @@ def _extract_message_text(data):
 
 def _read_sse(response):
     pieces = []
+    reasoning_chars = 0
     for raw_line in response.iter_lines(decode_unicode=False):
         if not raw_line:
             continue
@@ -463,9 +554,19 @@ def _read_sse(response):
             continue
         choice = choices[0]
         delta = choice.get("delta") or choice.get("message") or {}
+        reasoning = _reasoning_text(delta)
+        if reasoning:
+            if reasoning_chars == 0:
+                print("\n[whole_voice] 思维链：", flush=True)
+            # 流式思维链逐块输出，不额外换行，保持原样
+            print(reasoning, end="", flush=True)
+            reasoning_chars += len(reasoning)
         text = _content_text(delta.get("content"))
         if text:
             pieces.append(text)
+
+    if reasoning_chars:
+        print(f"\n[whole_voice] 思维链结束（{reasoning_chars} 字）\n", flush=True)
 
     result = "".join(pieces)
     if not result:
@@ -635,7 +736,10 @@ def synthesize_whole(
     change_gpt_fn,
     progress_cb=None,
 ):
-    """生成整段语音，返回 (mp3 路径, 状态文本)；参数问题抛 ValueError。"""
+    """生成整段语音，返回 (mp3 路径, 状态文本)；参数问题抛 ValueError。
+
+    每段的 speed 是可选语速倍率（缺省 1），实际使用 总语速 × speed。
+    """
     if not chara_name:
         raise ValueError("请先选择角色。")
     if not segments_data:
@@ -661,6 +765,8 @@ def synthesize_whole(
     total = len(segments_data)
     for index, segment in enumerate(segments_data):
         emotion, text = segment["emotion"], segment["text"]
+        # 最终语速 = 界面总语速 × 该段 speed（缺省 1）
+        effective_speed = round(float(speed) * parse_speed(segment.get("speed")), 2)
         reference = find_reference(folder, emotion)
         if reference is None:
             raise ValueError(
@@ -668,9 +774,10 @@ def synthesize_whole(
             )
 
         if progress_cb:
-            progress_cb(index / total, f"生成 {index + 1}/{total}：{emotion}")
+            label = emotion if effective_speed == 1 else f"{emotion} ×{effective_speed:g}"
+            progress_cb(index / total, f"生成 {index + 1}/{total}：{label}")
         synthesize = _make_synthesizer(
-            tts_fn, reference, text_language, top_k, top_p, temperature, speed
+            tts_fn, reference, text_language, top_k, top_p, temperature, effective_speed
         )
         try:
             pieces = mediaout.generate_audio_segments(text, synthesize, recognize_fn)
@@ -716,6 +823,7 @@ def build_ui(*, get_tts_wav_fn, change_sovits_fn, change_gpt_fn,
     entries = list_character_entries()
     choices = [(entry["label"], entry["key"]) for entry in entries]
     default_char = choices[0][1] if choices else None
+    default_params = load_synthesis_params(default_char, language_choices, default_language)
     default_prompt = ""
     if os.path.isfile(DEFAULT_PROMPT_PATH):
         try:
@@ -744,20 +852,24 @@ def build_ui(*, get_tts_wav_fn, change_sovits_fn, change_gpt_fn,
                     allow_custom_value=False,
                     scale=7,
                 )
-                refresh_chara = gr.Button("刷新角色", scale=1)
+                refresh_chara = gr.Button("刷新角色/参数", scale=1)
 
             gr.Markdown("情感标签只能使用：**" + "、".join(EMOTIONS) + "**")
+            gr.Markdown(
+                "speed 为每段语速倍率（可选，缺省 1，范围 0.5~2.0）："
+                "最终语速 = 界面总语速 × speed，大于 1 更快、小于 1 更慢。"
+            )
 
             segments = gr.Dataframe(
-                headers=["emotion", "text"],
-                datatype=["str", "str"],
+                headers=["emotion", "text", "speed"],
+                datatype=["str", "str", "number"],
                 type="array",
-                value=[["中立", ""]],
+                value=[["中立", "", DEFAULT_SPEED]],
                 row_count=(1, "dynamic"),
-                col_count=(2, "fixed"),
+                col_count=(3, "fixed"),
                 interactive=True,
                 wrap=True,
-                label="分段表（每行一段）",
+                label="分段表（每行一段，speed 缺省 1）",
             )
 
             with gr.Row():
@@ -775,22 +887,43 @@ def build_ui(*, get_tts_wav_fn, change_sovits_fn, change_gpt_fn,
                 import_json = gr.Button("JSON → 表格")
 
             with gr.Accordion("合成参数", open=True):
+                gr.Markdown(
+                    "切换角色时自动载入该角色 `meta.json` 里的合成参数，载入后仍可手动调整。"
+                )
                 with gr.Row():
                     text_language = gr.Dropdown(
                         label="语种",
                         choices=list(language_choices),
-                        value=default_language,
+                        value=default_params["text_language"],
                         scale=2,
                     )
-                    speed = gr.Slider(0.6, 1.65, value=1.0, step=0.05, label="语速")
+                    speed = gr.Slider(
+                        0.5, 2.0, value=default_params["speed"], step=0.05,
+                        label="总语速（与每段 speed 相乘）",
+                    )
                 with gr.Row():
-                    top_k = gr.Slider(1, 100, value=30, step=1, label="top_k")
-                    top_p = gr.Slider(0, 1, value=0.6, step=0.05, label="top_p")
-                    temperature = gr.Slider(0, 1, value=0.6, step=0.05, label="temperature")
+                    top_k = gr.Slider(
+                        1, 100, value=default_params["top_k"], step=1, label="top_k"
+                    )
+                    top_p = gr.Slider(
+                        0, 1, value=default_params["top_p"], step=0.05, label="top_p"
+                    )
+                    temperature = gr.Slider(
+                        0, 1, value=default_params["temperature"], step=0.05,
+                        label="temperature",
+                    )
                 with gr.Row():
-                    sentence_gap = gr.Slider(0, 1500, value=300, step=50, label="句间静音(ms)")
-                    segment_gap = gr.Slider(0, 3000, value=500, step=50, label="段间静音(ms)")
-                use_asr = gr.Checkbox(label="启用 ASR 字数校验（较慢）", value=True)
+                    sentence_gap = gr.Slider(
+                        0, 1500, value=default_params["sentence_gap_ms"], step=50,
+                        label="句间静音(ms)",
+                    )
+                    segment_gap = gr.Slider(
+                        0, 3000, value=default_params["segment_gap_ms"], step=50,
+                        label="段间静音(ms)",
+                    )
+                use_asr = gr.Checkbox(
+                    label="启用 ASR 字数校验（较慢）", value=default_params["use_asr"]
+                )
 
             generate_button = gr.Button("生成整段语音", variant="primary", size="lg")
             audio_output = gr.Audio(label="整段语音", type="filepath", interactive=False)
@@ -962,11 +1095,27 @@ def build_ui(*, get_tts_wav_fn, change_sovits_fn, change_gpt_fn,
             "{\n"
             '  "name": "角色显示名",\n'
             '  "sovits": "SoVITS_weights_v2ProPlus/xxx.pth",\n'
-            '  "gpt": "GPT_weights_v2ProPlus/xxx.ckpt"\n'
+            '  "gpt": "GPT_weights_v2ProPlus/xxx.ckpt",\n'
+            '  "top_k": 30,\n'
+            '  "top_p": 0.6,\n'
+            '  "temperature": 0.6,\n'
+            '  "speed": 1.0,\n'
+            '  "text_language": "中文",\n'
+            '  "sentence_gap_ms": 300,\n'
+            '  "segment_gap_ms": 500,\n'
+            '  "use_asr": true\n'
             "}\n"
             "```\n\n"
             "- `name`：角色列表里的显示名；不填则用文件夹名或压缩包名。\n"
             "- `sovits` / `gpt`：模型权重路径（相对项目根目录），生成时自动加载。\n"
+            "- `top_k` / `top_p` / `temperature`：采样参数，缺省分别为 30 / 0.6 / 0.6；"
+            "也兼容 `topk` / `topp` / `temp` 写法。\n"
+            "- `speed`：该角色的基准语速（0.5~2.0，缺省 1）；localemp 还会与每段 speed 相乘。\n"
+            "- `text_language`：语种，缺省“中文”，取值需与页面“语种”一致。\n"
+            "- `sentence_gap_ms` / `segment_gap_ms`：句间 / 段间静音毫秒数，缺省 300 / 500。\n"
+            "- `use_asr`：是否启用 ASR 字数校验，缺省 true。\n"
+            "- 以上合成参数全部可选；WebUI 切换角色或点击“刷新角色/参数”时会自动载入，"
+            "localemp 直接使用。\n"
             "- 参考音频建议 3~10 秒，也支持 `.wav` / `.ogg` / `.flac` / `.m4a`。\n"
             "- `charaset.txt`：可选，UTF-8 文本，会自动读入“角色人设”。\n"
             "- zip 结构相同，`meta.json` 在压缩包根目录或唯一一层子目录中均可。\n"
@@ -976,12 +1125,12 @@ def build_ui(*, get_tts_wav_fn, change_sovits_fn, change_gpt_fn,
     # ----------------------------- 事件绑定 -----------------------------
     def _add_row(rows):
         rows = [list(row) for row in (rows or [])]
-        rows.append(["中立", ""])
+        rows.append(["中立", "", DEFAULT_SPEED])
         return rows
 
     def _del_row(rows):
         rows = [list(row) for row in (rows or [])]
-        return rows[:-1] if rows else [["中立", ""]]
+        return rows[:-1] if rows else [["中立", "", DEFAULT_SPEED]]
 
     def _generate(chara_name, rows, language, k, p, temp, spd, sent_gap, seg_gap,
                   asr_enabled, progress=gr.Progress()):
@@ -1120,12 +1269,39 @@ def build_ui(*, get_tts_wav_fn, change_sovits_fn, change_gpt_fn,
         rows = segments_to_rows(segments_data)
         return rows, segments_to_json(segments_data), f"✅ 已生成 {len(segments_data)} 段"
 
-    def _refresh_characters():
-        new_choices = [(entry["label"], entry["key"]) for entry in list_character_entries()]
-        first = new_choices[0][1] if new_choices else None
-        return gr.update(choices=new_choices, value=first), load_persona(first)
+    def _character_updates(name):
+        params = load_synthesis_params(name, language_choices, default_language)
+        return (
+            load_persona(name),
+            gr.update(value=params["text_language"]),
+            gr.update(value=params["speed"]),
+            gr.update(value=params["top_k"]),
+            gr.update(value=params["top_p"]),
+            gr.update(value=params["temperature"]),
+            gr.update(value=params["sentence_gap_ms"]),
+            gr.update(value=params["segment_gap_ms"]),
+            gr.update(value=params["use_asr"]),
+        )
 
-    def _on_chara_change(name):
+    char_param_outputs = [
+        persona,
+        text_language,
+        speed,
+        top_k,
+        top_p,
+        temperature,
+        sentence_gap,
+        segment_gap,
+        use_asr,
+    ]
+
+    def _refresh_characters(current):
+        new_choices = [(entry["label"], entry["key"]) for entry in list_character_entries()]
+        keys = [key for _, key in new_choices]
+        value = current if current in keys else (keys[0] if keys else None)
+        return (gr.update(choices=new_choices, value=value),) + _character_updates(value)
+
+    def _on_persona_button(name):
         return load_persona(name)
 
     def _apply_template(name):
@@ -1144,9 +1320,11 @@ def build_ui(*, get_tts_wav_fn, change_sovits_fn, change_gpt_fn,
             gr.update(value=config["extra_json"]),
         )
 
-    refresh_chara.click(_refresh_characters, [], [chara, persona])
-    chara.change(_on_chara_change, [chara], [persona])
-    persona_load_button.click(_on_chara_change, [chara], [persona])
+    refresh_chara.click(
+        _refresh_characters, [chara], [chara] + char_param_outputs
+    )
+    chara.change(_character_updates, [chara], char_param_outputs)
+    persona_load_button.click(_on_persona_button, [chara], [persona])
     add_row.click(_add_row, [segments], [segments])
     del_row.click(_del_row, [segments], [segments])
     export_json.click(table_to_json, [segments], [segments_json, generate_status])
